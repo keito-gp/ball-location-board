@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ボール所在ボード — 返信と判断を漏らさない</title>
+<style>
+  :root { color-scheme: light; --ink:#1c2430; --muted:#667085; --line:#d9dee7; --bg:#f5f6f8; --card:#fff; --accent:#2456c8; --warn:#b42318; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, "Hiragino Sans", sans-serif; background:var(--bg); color:var(--ink); }
+  main { max-width:1180px; margin:0 auto; padding:28px 20px 48px; }
+  h1 { font-size:24px; margin:0 0 4px; }
+  .sub { color:var(--muted); margin:0 0 24px; font-size:14px; }
+  section { margin-bottom:28px; }
+  h2 { font-size:15px; margin:0 0 12px; }
+  .now { background:var(--ink); color:#fff; border-radius:14px; padding:22px; }
+  .now .label { font-size:12px; letter-spacing:.08em; opacity:.75; }
+  .now .title { font-size:26px; font-weight:700; margin:8px 0 6px; }
+  .now .meta, .now .empty { opacity:.85; font-size:14px; }
+  .board { display:grid; grid-template-columns:repeat(4,1fr); gap:14px; align-items:start; }
+  @media (max-width:900px){ .board{grid-template-columns:repeat(2,1fr);} }
+  @media (max-width:560px){ .board{grid-template-columns:1fr;} }
+  .col { background:#eceef2; border-radius:12px; padding:12px; min-height:120px; }
+  .col h3 { font-size:13px; margin:2px 2px 10px; color:var(--muted); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px; margin-bottom:10px; }
+  .card .t { font-weight:650; margin-bottom:6px; }
+  .meta { font-size:12.5px; color:var(--muted); line-height:1.55; }
+  .overdue { color:var(--warn); font-weight:700; }
+  .actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; }
+  button { font:inherit; font-size:12.5px; border:1px solid var(--line); background:#fff; border-radius:999px; padding:5px 10px; cursor:pointer; }
+  button:hover { border-color:var(--accent); color:var(--accent); }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  form { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; display:grid; grid-template-columns:2fr 1fr 1fr 1fr 1fr auto; gap:10px; align-items:end; }
+  @media (max-width:900px){ form{grid-template-columns:1fr 1fr;} }
+  label { font-size:12px; color:var(--muted); display:block; }
+  input, select { width:100%; font:inherit; font-size:14px; padding:8px; margin-top:4px; border:1px solid var(--line); border-radius:8px; background:#fff; color:var(--ink); }
+  .hidden-note { font-size:12.5px; color:var(--muted); padding:4px 2px; }
+  .toolbar { display:flex; gap:8px; margin-bottom:14px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>ボール所在ボード</h1>
+  <p class="sub">締め切りではなく、「ボールは今どっちにあるか」と「判断期限」を管理する。相手待ちは催促日まで一覧から消える。</p>
+
+  <section class="now" id="now" aria-live="polite"></section>
+
+  <div class="toolbar">
+    <button id="seed" type="button">デモ用サンプルを入れる</button>
+    <button id="clear" type="button">全データを消す</button>
+  </div>
+
+  <section>
+    <h2>ボード</h2>
+    <div class="board" id="board"></div>
+  </section>
+
+  <section>
+    <h2>登録</h2>
+    <form id="add">
+      <label>件名<input name="title" required placeholder="例：A社 日程候補の返信"></label>
+      <label>相手<input name="counterpart" placeholder="A社"></label>
+      <label>種別
+        <select name="type"><option value="reply">返信</option><option value="decision">判断</option><option value="submit">提出</option></select>
+      </label>
+      <label>期限<input name="due" type="datetime-local"></label>
+      <label>催促日（相手待ち時）<input name="nudge" type="date"></label>
+      <button class="primary" type="submit">追加</button>
+    </form>
+  </section>
+</main>
+<script>
+"use strict";
+const KEY = "ball-board-v1";
+const TYPES = { reply:"返信", decision:"判断", submit:"提出" };
+const COLS = [
+  ["todo","未着手"], ["mine","自分ボール"], ["waiting","相手待ち"], ["closed","完了・見送り"]
+];
+const NEXT = {
+  todo:    [["mine","自分ボールへ"],["waiting","相手待ちへ"],["passed","見送る"]],
+  mine:    [["waiting","相手待ちへ"],["done","完了"],["passed","見送る"]],
+  waiting: [["mine","自分のボールに戻す"],["done","完了"],["passed","見送る"]],
+  done:    [["mine","戻す"]],
+  passed:  [["mine","戻す"]]
+};
+let items = load();
+
+function load(){ try { return JSON.parse(localStorage.getItem(KEY)) || []; } catch { return []; } }
+function save(){ localStorage.setItem(KEY, JSON.stringify(items)); }
+function esc(s){ return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+function fmtDue(iso){
+  if(!iso) return "期限なし";
+  const d = new Date(iso);
+  return d.toLocaleString("ja-JP",{month:"numeric",day:"numeric",weekday:"short",hour:"2-digit",minute:"2-digit"});
+}
+function todayStr(){ const d=new Date(); return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0"); }
+// 相手待ちは催促日が来るまで一覧に出さない（このツールの核）
+function isHidden(it){ return it.status==="waiting" && it.nudge && it.nudge > todayStr(); }
+
+function render(){
+  const mine = items.filter(i=>i.status==="mine")
+    .sort((a,b)=>(a.due||"9999").localeCompare(b.due||"9999"));
+  const now = document.getElementById("now");
+  if(mine.length){
+    const it = mine[0];
+    const overdue = it.due && new Date(it.due) < new Date();
+    now.innerHTML = `<div class="label">今やる1件</div><div class="title">${esc(it.title)}</div>
+      <div class="meta">${esc(it.counterpart||"")} ・ ${TYPES[it.type]} ・ <span class="${overdue?"overdue":""}">${fmtDue(it.due)}${overdue?"（超過）":""}</span></div>`;
+  } else {
+    now.innerHTML = `<div class="label">今やる1件</div><div class="title">なし</div><div class="empty">自分のボールはありません。相手待ちは催促日まで出てきません。</div>`;
+  }
+
+  const board = document.getElementById("board");
+  board.innerHTML = COLS.map(([key,label])=>{
+    const inCol = items.filter(i => key==="closed" ? (i.status==="done"||i.status==="passed") : i.status===key);
+    const visible = inCol.filter(i=>!isHidden(i));
+    const hiddenCount = inCol.length - visible.length;
+    const cards = visible.map(it=>{
+      const overdue = it.due && new Date(it.due) < new Date() && it.status!=="done" && it.status!=="passed";
+      const statusNote = it.status==="passed" ? "見送り" : it.status==="done" ? "完了" : "";
+      return `<article class="card">
+        <div class="t">${esc(it.title)}</div>
+        <div class="meta">${esc(it.counterpart||"")} ・ ${TYPES[it.type]}${statusNote?" ・ "+statusNote:""}<br>
+        <span class="${overdue?"overdue":""}">${fmtDue(it.due)}${overdue?"（超過）":""}</span>
+        ${it.status==="waiting" && it.nudge ? `<br>催促日：${esc(it.nudge)}` : ""}
+        ${it.note ? `<br>理由：${esc(it.note)}` : ""}</div>
+        <div class="actions">${(NEXT[it.status]||[]).map(([to,label2])=>
+          `<button type="button" data-id="${it.id}" data-to="${to}">${label2}</button>`).join("")}
+          <button type="button" data-id="${it.id}" data-to="delete">削除</button></div>
+      </article>`;
+    }).join("");
+    const hidden = hiddenCount ? `<div class="hidden-note">催促日まで非表示：${hiddenCount}件</div>` : "";
+    return `<div class="col"><h3>${label}（${visible.length}）</h3>${cards}${hidden}</div>`;
+  }).join("");
+}
+
+document.getElementById("board").addEventListener("click", e=>{
+  const btn = e.target.closest("button[data-id]"); if(!btn) return;
+  const it = items.find(i=>i.id===btn.dataset.id); if(!it) return;
+  const to = btn.dataset.to;
+  if(to==="delete"){ items = items.filter(i=>i.id!==it.id); }
+  else {
+    if(to==="passed"){
+      const note = prompt("見送る理由（判断として記録します）", it.note||"");
+      if(note===null) return;
+      it.note = note;
+    }
+    if(to==="waiting" && (!it.nudge || it.nudge <= todayStr())){
+      const tmr = new Date(); tmr.setDate(tmr.getDate()+1);
+      const def = tmr.getFullYear()+"-"+String(tmr.getMonth()+1).padStart(2,"0")+"-"+String(tmr.getDate()).padStart(2,"0");
+      const nudge = prompt("催促日（YYYY-MM-DD）。この日まで一覧から消えます", def);
+      if(nudge===null) return;
+      if(!/^\d{4}-\d{2}-\d{2}$/.test(nudge) || isNaN(new Date(nudge+"T00:00:00"))){
+        alert("催促日は YYYY-MM-DD 形式で入力してください"); return;
+      }
+      it.nudge = nudge;
+    }
+    it.status = to;
+  }
+  save(); render();
+});
+
+document.getElementById("add").addEventListener("submit", e=>{
+  e.preventDefault();
+  const f = new FormData(e.target);
+  items.push({
+    id: Date.now().toString(36) + Math.random().toString(36).slice(2,7),
+    title: f.get("title").trim(), counterpart: f.get("counterpart").trim(),
+    type: f.get("type"), due: f.get("due") || "", nudge: f.get("nudge") || "",
+    status: "todo", note: ""
+  });
+  e.target.reset(); save(); render();
+});
+
+document.getElementById("seed").addEventListener("click", ()=>{
+  if(items.length && !confirm("今のデータをサンプルで置き換えますか？")) return;
+  const day = n => { const d=new Date(); d.setDate(d.getDate()+n);
+    return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0"); };
+  items = [
+    {id:"s1",title:"A社 日程候補の返信",counterpart:"A社",type:"reply",due:day(1)+"T12:00",nudge:"",status:"mine",note:""},
+    {id:"s2",title:"C社 課題URL提出",counterpart:"C社",type:"submit",due:day(1)+"T12:00",nudge:"",status:"mine",note:""},
+    {id:"s3",title:"B社 オファー受諾可否",counterpart:"B社",type:"decision",due:day(5)+"T15:00",nudge:"",status:"mine",note:""},
+    {id:"s4",title:"D社 結果連絡待ち",counterpart:"D社",type:"reply",due:"",nudge:day(3),status:"waiting",note:""},
+    {id:"s5",title:"E社 選考",counterpart:"E社",type:"decision",due:"",nudge:"",status:"passed",note:"条件が希望と合わないため"}
+  ];
+  save(); render();
+});
+document.getElementById("clear").addEventListener("click", ()=>{
+  if(confirm("全データを消しますか？")){ items=[]; save(); render(); }
+});
+render();
+</script>
+</body>
+</html>
